@@ -70,7 +70,7 @@ if (-not (Test-Path -LiteralPath $toolPython)) {
     & $installed[$bootstrapVersion] -m venv $toolVenv
     if ($LASTEXITCODE -ne 0) { throw "Failed to create release environment." }
 }
-& $toolPython -m pip install --upgrade "maturin>=1.1,<2.0" "twine>=5,<7" "uv>=0.8,<1"
+& $toolPython -m pip install --upgrade "maturin>=1.1,<2.0" "twine>=5,<7" "uv>=0.8,<1" pefile "tomli>=2,<3"
 if ($LASTEXITCODE -ne 0) { throw "Failed to install release tools." }
 
 $toolUv = Join-Path $toolVenv "Scripts\uv.exe"
@@ -102,7 +102,24 @@ New-Item -ItemType Directory -Force -Path $resolvedOutDir | Out-Null
 
 foreach ($interpreter in $interpreters) {
     Write-Host "Building CPython $($interpreter.Version) wheel..."
-    & $toolPython -m maturin build --release --locked --interpreter $interpreter.Path --out $resolvedOutDir
+    $featureArgs = @()
+    $env:PYO3_PYTHON = $interpreter.Path
+    if ([version]$interpreter.Version -ge [version]'3.11') {
+        $headerVenv = Join-Path $toolVenv "headers-$($interpreter.Version)"
+        & $toolUv venv --python $interpreter.Path --allow-existing $headerVenv
+        if ($LASTEXITCODE -ne 0) { throw "Failed to create SharedBox header environment." }
+        $headerPython = Join-Path $headerVenv 'Scripts/python.exe'
+        & $toolUv pip install --python $headerPython "sharedbox>=0.12,<0.13"
+        if ($LASTEXITCODE -ne 0) { throw "Failed to install SharedBox for Python $($interpreter.Version)." }
+        $env:SHAREDBOX_INCLUDE = (& $headerPython -c "import sharedbox; print(sharedbox.get_include())").Trim()
+        if ($LASTEXITCODE -ne 0) { throw "Could not locate SharedBox headers." }
+        $featureArgs = @('--features', 'streambox', '--auditwheel', 'repair')
+    }
+    # MinGW wheel repair can modify Cargo's cached DLL. Relink before packaging
+    # so a repeated release build discovers and bundles its original imports.
+    & cargo clean --release -p nifpga-fast-fifo-recv
+    if ($LASTEXITCODE -ne 0) { throw "Failed to clear the cached extension." }
+    & $toolPython -m maturin build @featureArgs --release --locked --interpreter $interpreter.Path --out $resolvedOutDir
     if ($LASTEXITCODE -ne 0) { throw "Wheel build failed for Python $($interpreter.Version)." }
 }
 
@@ -113,6 +130,10 @@ $wheels = @(
         if ($matchingWheels.Count -ne 1) {
             throw "Expected exactly one newly built cp$tag wheel in $resolvedOutDir; found $($matchingWheels.Count)."
         }
+        $env:RELEASE_WHEEL = $matchingWheels[0].FullName
+        $env:RELEASE_PYTHON_VERSION = $interpreter.Version
+        & $toolPython -c "import os, sys; from pathlib import Path; sys.path.insert(0, 'scripts'); from verify_wheels import verify_wheel; import tomli; version = tomli.loads(Path('Cargo.toml').read_text())['package']['version']; verify_wheel(Path(os.environ['RELEASE_WHEEL']), version, os.environ['RELEASE_PYTHON_VERSION'])" | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Wheel inspection failed for Python $($interpreter.Version)." }
         $matchingWheels[0]
     }
 )
@@ -131,10 +152,18 @@ if (-not $SkipTests) {
             & $interpreter.Path -m venv $testVenv
             if ($LASTEXITCODE -ne 0) { throw "Failed to create test environment for Python $($interpreter.Version)." }
             $testPython = Join-Path $testVenv "Scripts\python.exe"
-            & $testPython -m pip install --disable-pip-version-check $wheel[0].FullName
+            $package = $wheel[0].FullName
+            if ([version]$interpreter.Version -ge [version]'3.11') { $package += '[streambox]' }
+            & $testPython -m pip install --disable-pip-version-check $package numpy
             if ($LASTEXITCODE -ne 0) { throw "Failed to install the Python $($interpreter.Version) wheel." }
             & $testPython -c "import nifpga_fast_fifo_recv; print(nifpga_fast_fifo_recv.__file__)"
             if ($LASTEXITCODE -ne 0) { throw "Import test failed for Python $($interpreter.Version)." }
+            if ([version]$interpreter.Version -ge [version]'3.11') {
+                & $testPython -c "from nifpga_fast_fifo_recv import NifpgaFastFifoRecvStreamBox, create_stream"
+                if ($LASTEXITCODE -ne 0) { throw "StreamBox API missing from wheel." }
+            }
+            & $testPython -m unittest discover -s tests -v
+            if ($LASTEXITCODE -ne 0) { throw "Runtime tests failed for Python $($interpreter.Version)." }
         }
         finally {
             if (Test-Path -LiteralPath $testVenv) { Remove-Item -LiteralPath $testVenv -Recurse -Force }

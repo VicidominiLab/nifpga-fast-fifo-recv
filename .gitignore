@@ -18,6 +18,7 @@ htmlcov/
 
 # Python environments
 .venv/
+.venv-*/
 venv/
 env/
 .release-venv/

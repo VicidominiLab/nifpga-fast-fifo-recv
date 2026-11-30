@@ -1,287 +1,170 @@
 # nifpga-fast-fifo-recv
-An unofficial Python module for fast reading of data from NI FPGA FIFOs with a separate thread.
 
-This module provides in Python a class and the methods to start a separate thread which acquire continously 
-data and store them into a queue which can be read asynchronously. 
-This allows to receive data from FPGA in Python ideally without loosing data even for fast data-rate.
+Read NI FPGA U64 FIFOs from a native worker thread while Python processes the
+results. Choose the existing queue reader or publish directly into a SharedBox
+SharedStream for consumption across processes.
 
-The module is developed in Rust by using `maturin`, `pyo3` and the Rust library `nifpga-dll`, an unofficial Rust bindings to `NiFpga.dll` library.
-As described in the example below, `nifpga-fast-fifo-recv` does not require the `nifpga` Python module but in typical applications is strongly recommended to use with it.
+Windows x64, CPython 3.10-3.14. StreamBox requires Python 3.11+ and SharedBox 0.12.x.
+This is an unofficial library, unaffiliated with NI.
 
-Disclaimer: **The `nifpga-fast-fifo-recv` Python module is NOT an official NI library!** This library is an independent and autonomous development, unaffiliated with NI.
-## NI proprietary software policy
+See [Implementation notes](IMPLEMENTATION.md) for the worker loops, buffering,
+SharedStream bridge, error handling and thread lifecycle.
 
-**This repository and its source and binary distributions contain no proprietary
-NI source code, object code, or library binaries.** The project uses open-source
-Rust bindings to declare NI API functions; these bindings do not include NI's
-proprietary implementation.
+## Install
 
-**NI integration is permitted only through dynamic linking** to `NiFpga.dll`
-provided by a separate, official NI installation on the user's computer.
-Statically linking, embedding, copying, bundling, or redistributing proprietary
-NI code or libraries in this repository or its releases is not permitted.
-
-No NI software is required to build the package. Importing and using it requires
-the official NI runtime and the appropriate hardware drivers installed separately.
-
-
-
-
-
-
-
-
-
-## Usage ##
-### Installation ###
-```
+```sh
 pip install nifpga-fast-fifo-recv
+# SharedStream support (Python 3.11+):
+pip install "nifpga-fast-fifo-recv[streambox]"
 ```
 
-### Example ###
+Install the official NI runtime and hardware drivers separately. Importing the
+module requires a compatible 64-bit `NiFpga.dll`. Builds do not require NI software;
+NI libraries are dynamically linked and are never bundled or redistributed.
+
+## Queue reader
 
 ```python
 from nifpga_fast_fifo_recv import NifpgaFastFifoRecv
-fifo = NifpgaFastFifoRecv(bitfile = "myfile.lvbitx",
-                          signature = bitfile_signature,
-                          ni_address = "RIO0",
-                          run = False,
-                          close_on_reset = True,
-                          fifo = fifo_number,
-                          dma_buffer_size = 500000,
-                          fifo_reading_buffer = 10000,
-                          min_packet = 2,
-                          )
 
-fifo.thread_start()
-
-assert(fifo.thread_is_running()==True)
-
-for i in range(0,100):
-    data=fifo.get_data()
-    print(data)
-    do_something_complicate(data)
-    
-fifo.thread_stop()
-
-assert(fifo.thread_is_running()==False)
-```
-
-Please note that in the example above `run = False` that means that the FPGA suppose to be already programmed
-with the identical bitfile and in a run state. This can be done by external program or a high-level LabView code,
-or the python script before or in a separate thread/process. For example, it is possible to make a script load,
-configure some register and run the bitfile by the standard `nifpga` library.
-Once it is running it is possible at the same time use into another thread or process the
-`NifpgaFastFifoRecv`, do the `thread_start()` and `get_data()`.
-
-If you do not need to control registers or other things you can directly run the bitfile from `NifpgaFastFifoRecv`
-simply by set `run = True`.
-
-Routine startup, FIFO configuration, and shutdown messages are printed only when
-`debug=True` is passed to the constructor. Errors remain visible on standard error
-and in `get_status()["last_error"]`. Calling `thread_stop()` more than once is safe.
-
-The constructor validates packet and buffer sizes, optional queue capacity, and
-nonempty strings without NUL characters, raising `ValueError` before starting a
-worker. Hardware and NI driver errors are still reported asynchronously through
-`get_status()`. The default NI address is `RIO0`; `get_conf()` includes `debug`
-and `max_queue_chunks`. The existing ten-item `get_conf_as_tuple()` is unchanged.
-`thread_stop()` releases the Python GIL while waiting for the reader to finish,
-so other Python threads can continue running.
-
-### Optional queue limit
-
-By default, `max_queue_chunks=None` keeps the queue unlimited. To limit it, pass
-a positive number of chunks to the constructor, for example:
-
-```python
 fifo = NifpgaFastFifoRecv(
     bitfile="myfile.lvbitx",
     signature=bitfile_signature,
     ni_address="RIO0",
     fifo=fifo_number,
-    fifo_reading_buffer=10000,
+    run=False,
+    close_on_reset=True,
+    dma_buffer_size=500_000,
+    fifo_reading_buffer=10_000,
+    min_packet=2,
     max_queue_chunks=100,
 )
+fifo.thread_start()
+try:
+    for _ in range(100):
+        words = fifo.get_data_as_numpy()
+        # Process words here; empty arrays mean no queued data is available yet.
+finally:
+    fifo.thread_stop()
 ```
 
-Each chunk contains at most `fifo_reading_buffer` elements, rounded down to a
-multiple of `min_packet`. Each element is eight bytes, so this example limits
-queued sample data to 8,000,000 bytes (plus queue bookkeeping, the worker buffer,
-and arrays or lists held by Python).
-
-If the queue fills, the reader stops instead of blocking or silently discarding
-data. The chunk that could not be queued is counted in
-`get_status()["elements_dropped"]`; `queue_overflow` becomes `True` and
-`last_error` describes the failure. The next call to any `get_data*()` method
-raises `OverflowError` once without consuming queued data. After catching it,
-subsequent calls can drain the chunks accepted before overflow. Stop the reader
-and drain those chunks before restarting; restarting resets the diagnostics.
-
-Hardware-free tests can be run with `cargo test --locked` and, after installing
-the built wheel, `python -m unittest discover -s tests -v`.
-
-### How to get the `signature` and the `fifo_number` (from FIFO name)
-The `nifpga_fast_fifo_recv` in can work alone but in real application is used with `nifpga`.
-The bit file `.lvbitx` is actually an XML file. There is possible to find its signature and the correspondence between 
-FIFO-number and FIFO name given at LabView compilation time.
-Note typically if you have a single fifo in the bitfile, `fifo=0`.
-The `nifpga` library can ease to extract the signature and the fifo number from the bitfile.
+With `run=False`, load and run the same bitfile first, for example through
+[`nifpga.Session`](https://github.com/ni/nifpga-python). Use `run=True` when this reader should run the bitfile itself.
+To obtain the signature and FIFO number:
 
 ```python
 import nifpga
-bitfile_reader = nifpga.Bitfile(bitfile)
-bitfile_signature = bitfile_reader.signature
-bitfile_fifo_number = {i: n for n, i in enumerate(self.bitfile_reader.fifos.keys())}
-fifo_number = bitfile_fifo_number["MYFIFO"]
+
+bitfile = nifpga.Bitfile("myfile.lvbitx")
+bitfile_signature = bitfile.signature
+fifo_number = bitfile.fifos["MYFIFO"].number
 ```
 
+`get_data()` and `get_data_as_list()` return a list; `get_data_as_ntuple()` returns
+a tuple. Each getter drains the available queue. `get_conf()` returns configuration;
+`get_status()` reports acquisition counters and errors. Enable `debug=True` for
+routine startup and shutdown messages. `thread_stop()` is safe to repeat and
+releases the GIL while joining the worker.
 
-### Object structure ###
-The module structure is the following:
+The queue is unlimited unless `max_queue_chunks` is set. Each chunk holds at most
+`fifo_reading_buffer` U64 words, rounded down to a multiple of `min_packet`.
+The example bounds queued samples to about 8 MB, plus bookkeeping and other buffers.
+If the queue fills, acquisition stops: `queue_overflow` becomes true and
+`elements_dropped` records the rejected chunk. The next data getter raises
+`OverflowError` once; subsequent calls can drain accepted chunks. Stop and drain
+before restarting, which resets diagnostics.
 
+## SharedStream reader
+
+Python 3.11-3.14 release wheels include `NifpgaFastFifoRecvStreamBox`. Install the
+`streambox` extra to add its Python dependency. The native worker reads directly
+into reserved stream slots; consumers receive `(word_offset, uint64_array)` items.
+The offset counts words, starting at zero.
+
+```python
+from nifpga_fast_fifo_recv import NifpgaFastFifoRecvStreamBox, create_stream
+
+stream = create_stream(max_samples=65_536, capacity=16)
+reader = stream.reader(mode="lossless", start="oldest")  # Register before capture.
+fifo = NifpgaFastFifoRecvStreamBox(
+    bitfile="myfile.lvbitx", signature=bitfile_signature, ni_address="RIO0",
+    fifo=fifo_number, run=False, close_on_reset=True,
+    fifo_reading_buffer=65_536, min_packet=2,
+    stream=stream, stream_timeout_ms=1000,
+)
+try:
+    fifo.thread_start()
+    for _ in range(100):
+        position, words = reader.receive(timeout=2)
+        # Process words here; keep receiving while acquisition runs.
+finally:
+    fifo.thread_stop()
+    reader.close()
+    stream.close()
+    stream.unlink()
 ```
-class NifpgaFastFifoRecv(object)
-     |
-     |  NifpgaFastFifoRecv(bitfile='X', signature='ABCD12345678', ni_address='RIO0', run=False, close_on_reset=False, fifo=0, dma_buffer_size=50000, fifo_reading_buffer=10000, min_packet=1, delay_us=0, debug=False, *, max_queue_chunks=None)
-     |  
-     |  Methods defined here:
-     |  
-     |  get_conf(self, /)
-     |      get the current configuration
-     |  
-     |  get_data(self, /)
-     |      get data from the internal queue
-     |  
-     |  thread_is_running(self, /)
-     |      thread_is_running return true is thread is running
-     |  
-     |  thread_start(self, /)
-     |      thread_start run the thread
-     |  
-     |  thread_stop(self, /)
-     |      thread_stop stop the thread
-```
 
+The rounded reading buffer must fit one stream slot. Missing or disconnected
+readers, a full lossless stream exceeding `stream_timeout_ms`, or NI errors stop
+the worker and set `get_status()["last_error"]`. Stop interrupts stream waits;
+a blocked NI driver call still depends on the driver. Consumers can drain committed
+items before `sharedbox.EndOfStream`. Stopping permanently ends the stream:
+create a fresh stream and reader for another acquisition.
 
+This reader has no `get_data*()` methods. It removes intermediate producer copies;
+consumers still copy data, and no throughput improvement is guaranteed.
 
-## Developer ##
+## Build and release
 
-In order to compile this project you need *maturin* 
-
-```
-pip install maturin
-```
-
-**Building the package does not require the NI SDK, NI drivers, or NI runtime
-libraries.** Rust generates the import library during compilation, so wheels
-can be built on machines with no NI software installed, including CI runners.
-
-**Importing and using the package requires a normal installation of the official
-NI runtime and the appropriate drivers for your hardware.** This installation
-must provide the compatible 64-bit `NiFpga.dll`. The package links to that DLL
-dynamically at runtime; NI software is not included in the wheel and must be
-installed separately on the computer running the application.
-
-### GitHub Actions and PyPI publishing
-
-`.github/workflows/publish.yml` builds Windows x64 wheels for CPython 3.10–3.14
-on standard GitHub-hosted Windows runners without installing any NI software.
-It checks the wheel metadata, rejects bundled NI DLLs or libraries, and checks
-the extension's PE import table for `NiFpga.dll`. These checks do not load the
-extension; runtime tests remain a separate check on a machine with NI installed.
-
-Pushes to `main`, pull requests, and manual workflow runs build downloadable
-artifacts. Pushing a tag matching the package version, such as `v0.102.2` for
-`version = "0.102.2"`, also publishes all five wheels and a source distribution
-to PyPI after every build succeeds.
-
-Before the first upload, configure a GitHub Trusted Publisher in the existing
-PyPI project's publishing settings:
-
-- Owner: `VicidominiLab`
-- Repository: `nifpga-fast-fifo-recv`
-- Workflow filename: `publish.yml`
-- Environment: `pypi`
-
-The publishing job uses GitHub OIDC and needs no stored PyPI API token. See the
-[PyPI Trusted Publishing instructions](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
-Tags created before this workflow was added do not trigger it retroactively.
-
-### Build and publish Windows wheels locally
-
-On a Windows machine with Rust, MSYS2 UCRT64, and the desired CPython versions
-installed, run the local build script below. Its import checks require the NI
-runtime; use `-SkipTests` to build without installing NI software:
+Use Rust and a Windows toolchain. StreamBox also needs a C++20 compiler and
+SharedBox headers. A source build keeps StreamBox optional:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\release.ps1
+python -m pip install maturin "sharedbox>=0.12,<0.13"
+$env:PYO3_PYTHON = (Get-Command python).Source
+cargo clean --release -p nifpga-fast-fifo-recv
+python -m maturin build --release --features streambox --auditwheel repair --out dist
 ```
 
-The script adds `C:\msys64\ucrt64\bin` to `PATH`, discovers every CPython 3.10+
-registered with the Windows `py` launcher, builds a release wheel for each one,
-checks the wheel metadata, and tests each wheel in a clean virtual environment.
-When an explicitly requested version is not installed system-wide, the script
-downloads an isolated, uv-managed CPython into `.release-python`. This directory
-is ignored by Git and can be deleted after the release. At least one system
-Python 3.10+ installation is needed to bootstrap the release tools. Use
-`-PythonInstallDir` to select a different temporary location.
-The same workflow is available through the batch wrapper:
-
-```bat
-build-wheels.bat
-```
-
-To require a specific complete set of interpreters (and fail if one is missing),
-use for example:
+Omit `--features streambox` for a queue-only build, including Python 3.10.
+Headers are discovered through `PYO3_PYTHON` or `SHAREDBOX_INCLUDE`. Install the
+built wheel and run the hardware-free checks (imports require the NI runtime):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\release.ps1 -PythonVersion 3.10,3.11,3.12,3.13,3.14
+cargo test --locked
+python -m unittest discover -s tests -v
 ```
 
-Wheels are written to `dist`. Upload is intentionally separate from the default
-build. Configure a PyPI API token in `$env:TWINE_PASSWORD` and use `__token__` as
-the username:
+[GitHub Actions](.github/workflows/publish.yml) builds CPython 3.10-3.14 Windows
+x64 wheels without NI software, checks metadata, StreamBox presence on 3.11+,
+and external NI linkage, and creates a source distribution. Pushes to `main`,
+pull requests, and manual runs produce artifacts. A tag matching `Cargo.toml`
+(for example `v0.103.0`) publishes to PyPI through Trusted Publishing.
+Configure the PyPI publisher for owner `VicidominiLab`, this repository, workflow
+`publish.yml`, and environment `pypi` before tagging.
+
+For local builds with MSYS2 UCRT64 and the Windows Python launcher:
 
 ```powershell
-$env:TWINE_USERNAME = "__token__"
-$env:TWINE_PASSWORD = "pypi-your-token"
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\release.ps1 -PythonVersion 3.10,3.11,3.12,3.13,3.14 -Publish
+.\scripts\release.ps1 -PythonVersion 3.10,3.11,3.12,3.13,3.14 -OutDir dist-release
 ```
 
-Use `-Repository testpypi -Publish` for a TestPyPI trial. Existing files in
-`dist` are included in validation and upload, so use a fresh output directory
-for each release (for example, `-OutDir dist-0.101.11`).
+The script builds StreamBox on 3.11+, validates wheels, and runs runtime tests.
+Use `-SkipTests` on machines without NI software. Upload is separate: add
+`-Publish` with Twine credentials configured, or `-Repository testpypi -Publish`
+for TestPyPI. Use a fresh output directory for each release.
 
-The publishing batch wrapper automatically supplies `-Publish` and forwards any
-additional options:
+## License
 
-```bat
-publish-wheels.bat -PythonVersion 3.10,3.11,3.12,3.13,3.14
-publish-wheels.bat -Repository testpypi -PythonVersion 3.13
-```
+[MIT](LICENSE.md). Copyright Istituto Italiano di Tecnologia.
 
-# License #
-Copyright (c) 2023 Istituto Italiano di Tecnologia
+## NI libraries and dynamic linking
 
-Permission is hereby granted, free of charge, to any person
-obtaining a copy of this software and associated documentation
-files (the "Software"), to deal in the Software without
-restriction, including without limitation the rights to use,
-copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following
-conditions:
+Before importing or using this package, install the official NI runtime and
+hardware drivers, including a compatible 64-bit `NiFpga.dll`, obtained from NI
+under the required NI licenses. This package provides neither NI software nor
+its license; the project's MIT license covers only this project's code.
 
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
-HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-
+The package links dynamically to your installed `NiFpga.dll`. No proprietary NI
+code or binaries are included, statically linked, or redistributed. Release
+checks reject bundled NI libraries and verify dynamic NI API imports.

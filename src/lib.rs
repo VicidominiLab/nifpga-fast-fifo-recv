@@ -18,6 +18,8 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "streambox")]
+mod streambox;
 
 #[derive(Clone)]
 #[pyclass]
@@ -292,12 +294,23 @@ fn fpga_loop(
 fn nifpga_fast_fifo_recv(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // m.add_function(wrap_pyfunction!(sum_as_string, m)?)?;
     m.add_class::<NifpgaFastFifoRecv>()?;
+    #[cfg(feature = "streambox")]
+    {
+        m.add_class::<streambox::NifpgaFastFifoRecvStreamBox>()?;
+        m.add_function(wrap_pyfunction!(streambox::create_stream, m)?)?;
+    }
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("__doc__", env!("CARGO_PKG_DESCRIPTION"))?;
 
     m.add(
         "__all__",
-        vec!["NifpgaFastFifoRecv", "__version__", "__doc__"],
+        {
+            #[allow(unused_mut)]
+            let mut exports = vec!["NifpgaFastFifoRecv", "__version__", "__doc__"];
+            #[cfg(feature = "streambox")]
+            exports.extend(["NifpgaFastFifoRecvStreamBox", "create_stream"]);
+            exports
+        },
     )?;
 
     Ok(())

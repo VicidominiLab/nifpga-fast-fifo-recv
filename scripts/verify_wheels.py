@@ -23,6 +23,22 @@ def verify_wheel(path, expected_version, python_version):
         if len(modules) != 1:
             raise ValueError(f'{path.name}: expected exactly one Python extension')
 
+        # MinGW runtime imports may be renamed by wheel repair. Every such
+        # import must resolve inside the wheel, including transitive DLL imports.
+        bundled = {Path(name).name.lower() for name in names}
+        for name in names:
+            if not name.lower().endswith(('.pyd', '.dll')):
+                continue
+            with pefile.PE(data=archive.read(name), fast_load=True) as native:
+                native.parse_data_directories(
+                    directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']]
+                )
+                for entry in getattr(native, 'DIRECTORY_ENTRY_IMPORT', []):
+                    dependency = entry.dll.decode().lower()
+                    if dependency.startswith(('libstdc++', 'libgcc_', 'libwinpthread')):
+                        if dependency not in bundled:
+                            raise ValueError(f'{path.name}: missing runtime DLL: {dependency}')
+
         metadata_files = [name for name in names if name.endswith('.dist-info/METADATA')]
         if len(metadata_files) != 1:
             raise ValueError(f'{path.name}: expected exactly one package metadata file')
@@ -34,7 +50,16 @@ def verify_wheel(path, expected_version, python_version):
         if not path.name.endswith(f'-{python_tag}-{python_tag}-win_amd64.whl'):
             raise ValueError(f'{path.name}: expected a {python_tag} Windows x64 wheel')
 
-        with pefile.PE(data=archive.read(modules[0]), fast_load=True) as binary:
+        extension = archive.read(modules[0])
+        if tuple(map(int, python_version.split('.'))) >= (3, 11):
+            for export in (b'NifpgaFastFifoRecvStreamBox', b'create_stream'):
+                if export not in extension:
+                    raise ValueError(f'{path.name}: StreamBox API missing: {export.decode()}')
+            dependencies = metadata.get_all('Requires-Dist', [])
+            if not any('sharedbox' in dep and 'streambox' in dep for dep in dependencies):
+                raise ValueError(f'{path.name}: missing StreamBox optional dependency')
+
+        with pefile.PE(data=extension, fast_load=True) as binary:
             if binary.FILE_HEADER.Machine != 0x8664:
                 raise ValueError(f'{path.name}: extension is not Windows x64')
             binary.parse_data_directories(

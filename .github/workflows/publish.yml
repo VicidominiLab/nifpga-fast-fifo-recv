@@ -46,6 +46,9 @@ jobs:
           }
       - name: Install build and artifact inspection tools
         run: python -m pip install "maturin>=1.1,<2" "twine>=6,<7" pefile "tomli>=2,<3"
+      - name: Install SharedBox headers for StreamBox wheels
+        if: matrix.python != '3.10'
+        run: python -m pip install "sharedbox>=0.12,<0.13"
       - name: Check release tag matches package version
         if: github.ref_type == 'tag'
         env:
@@ -69,7 +72,13 @@ jobs:
             cargo generate-lockfile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          python -m maturin build --release --locked --target x86_64-pc-windows-msvc --interpreter $env:PYO3_PYTHON --out dist
+          $featureArgs = @()
+          if ('${{ matrix.python }}' -ne '3.10') {
+            $featureArgs = @('--features', 'streambox')
+            $env:SHAREDBOX_INCLUDE = python -c "import sharedbox; print(sharedbox.get_include())"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python -m maturin build @featureArgs --release --locked --target x86_64-pc-windows-msvc --interpreter $env:PYO3_PYTHON --out dist
       - name: Build source distribution
         if: matrix.python == '3.13'
         run: python -m maturin sdist --out dist

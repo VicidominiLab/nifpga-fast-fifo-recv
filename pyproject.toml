@@ -13,10 +13,13 @@ classifiers = [
 ]
 dynamic = ["version"]
 
+[project.optional-dependencies]
+streambox = ["sharedbox>=0.12.0,<0.13; python_version >= '3.11'"]
+
 [tool.maturin]
 features = ["pyo3/extension-module"]
-sdist-include = ['README.md', "LICENSE.md", "requirements.txt"]
-sdist-exclude = ['nifpga.*', ".idea/"]
+include = [{ path = "bridge/*", format = "sdist" }, { path = "tests/*.py", format = "sdist" }]
+exclude = [{ path = "nifpga.*", format = "sdist" }, { path = "out.txt", format = "sdist" }, { path = "PLAN.md", format = "sdist" }, { path = "scripts/prove_stream_interop.py", format = "sdist" }]
 
 [project.urls]
 Documentation = "https://github.com/VicidominiLab/nifpga-fast-fifo-recv"
